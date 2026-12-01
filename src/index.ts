@@ -805,52 +805,57 @@ export class PageStreamer {
     // Chromium's own network error page: nothing of ours belongs there, and its
     // auto-reload into the real page fires domcontentloaded again.
     if (page.isClosed() || page.url().startsWith('chrome-error://')) return;
-    // Claim this document exactly once. The check-and-set runs as a single evaluate inside
-    // the page, so two callers racing (the listener and an explicit call after goto or
-    // refreshPage) cannot both win; the custom JS must never run twice in one document.
-    let claimed = false;
+    // Read before touching the page, so nothing slow sits between claim and insert.
+    const read = async (file: string | undefined, kind: string) => {
+      if (!file) return null;
+      if (!fs.existsSync(file)) {
+        console.warn(`${kind} file ${file} not found; skipping injection`);
+        return null;
+      }
+      try {
+        return await readFileWithRetry(file);
+      } catch (err) {
+        console.error(`Failed to read ${kind} from ${file}:`, err);
+        return null;
+      }
+    };
+    const css = await read(this.opts.injectCss, 'CSS');
+    const js = await read(this.opts.injectJs, 'JS');
+    if (css === null && js === null) return;
+    // Claim the document and insert both tags in ONE evaluate, which runs to completion
+    // inside a single document. Separate calls (claim, addStyleTag, addScriptTag) can
+    // straddle a navigation: CI caught the claim landing in the old document and the
+    // script in the new one, whose own load then ran the channel JS a second time. Two
+    // callers racing (this listener and an explicit call after goto or refreshPage)
+    // cannot both claim, so the custom JS never runs twice in one document.
+    let injected = false;
     try {
-      claimed = await page.evaluate(() => {
+      injected = await page.evaluate(({ css, js }) => {
         const key = Symbol.for('page-stream.custom-content');
         const w = window as any;
         if (w[key]) return false;
         Object.defineProperty(w, key, { value: true });
+        const parent = document.head || document.documentElement;
+        if (css !== null) {
+          const style = document.createElement('style');
+          style.textContent = css;
+          parent.appendChild(style);
+        }
+        if (js !== null) {
+          const script = document.createElement('script');
+          script.textContent = js;
+          parent.appendChild(script);
+        }
         return true;
-      });
+      }, { css, js });
     } catch (err: any) {
       // The document was replaced mid-call; that load's own event will inject.
       console.warn(`[inject] Skipped a document that navigated away: ${err.message || err}`);
       return;
     }
-    if (!claimed) return;
-    // Inject custom CSS if provided
-    if (this.opts.injectCss) {
-      if (fs.existsSync(this.opts.injectCss)) {
-        try {
-          const cssContent = await readFileWithRetry(this.opts.injectCss);
-          await page.addStyleTag({ content: cssContent });
-          console.log(`Injected CSS from ${this.opts.injectCss}`);
-        } catch (err) {
-          console.error(`Failed to inject CSS from ${this.opts.injectCss}:`, err);
-        }
-      } else {
-        console.warn(`CSS file ${this.opts.injectCss} not found; skipping injection`);
-      }
-    }
-    // Inject custom JS if provided
-    if (this.opts.injectJs) {
-      if (fs.existsSync(this.opts.injectJs)) {
-        try {
-          const jsContent = await readFileWithRetry(this.opts.injectJs);
-          await page.addScriptTag({ content: jsContent });
-          console.log(`Injected JS from ${this.opts.injectJs}`);
-        } catch (err) {
-          console.error(`Failed to inject JS from ${this.opts.injectJs}:`, err);
-        }
-      } else {
-        console.warn(`JS file ${this.opts.injectJs} not found; skipping injection`);
-      }
-    }
+    if (!injected) return;
+    if (css !== null) console.log(`Injected CSS from ${this.opts.injectCss}`);
+    if (js !== null) console.log(`Injected JS from ${this.opts.injectJs}`);
   }
 }
 
