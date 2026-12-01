@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import { chromium, Browser, Page, BrowserContext } from 'playwright';
 import os from 'node:os';
 
-interface StreamOptions {
+export interface StreamOptions {
   url: string;
   ingest: string; // e.g. srt://host:port?streamid=... or rtmp://...
   width: number;
@@ -202,6 +202,7 @@ export class PageStreamer {
       let pageFound = this.persistentContext.pages()[0];
       if (!pageFound) {
         pageFound = await this.persistentContext.newPage();
+        this.reinjectOnEveryLoad(pageFound);
         // Add custom headers before navigation
         await pageFound.setExtraHTTPHeaders({
           'x-wdsoit-bot-bypass': 'true'
@@ -221,6 +222,7 @@ export class PageStreamer {
         }
       } else {
         // Page already exists (app mode auto-navigated). Set custom headers and reload.
+        this.reinjectOnEveryLoad(pageFound);
         await pageFound.setExtraHTTPHeaders({
           'x-wdsoit-bot-bypass': 'true'
         });
@@ -257,6 +259,7 @@ export class PageStreamer {
       // Inject visibility override early via init script
       await ctx.addInitScript({ content: VISIBILITY_OVERRIDE_SCRIPT });
       this.page = await ctx.newPage();
+      this.reinjectOnEveryLoad(this.page);
       // Add custom headers
       await this.page.setExtraHTTPHeaders({
         'x-wdsoit-bot-bypass': 'true'
@@ -774,35 +777,85 @@ export class PageStreamer {
     }
   }
 
+  /**
+   * Re-apply --inject-css/--inject-js on EVERY main-frame load, not only the loads
+   * page-stream starts itself.
+   *
+   * Chromium reloads a page on its own: its network error page retries when connectivity
+   * returns, and a captured page may meta-refresh or set location. None of those go through
+   * refreshPage(), and addStyleTag/addScriptTag live only as long as the document they were
+   * added to. On 2026-12-01 a 90-minute network loss on display-1 ended with every channel
+   * back on air but unstyled, until someone ran the refresh workflow by hand.
+   *
+   * This is a domcontentloaded listener rather than an init script so each load re-reads
+   * the files: a stylesheet changed by a deploy still takes effect on the next refresh,
+   * without a container restart. injectCustomContent is idempotent per document, so the
+   * explicit calls after page-stream's own loads and this listener cannot double up.
+   */
+  private reinjectOnEveryLoad(page: Page) {
+    if (!this.opts.injectCss && !this.opts.injectJs) return;
+    page.on('domcontentloaded', () => {
+      this.injectCustomContent(page).catch(err =>
+        console.error('[inject] Re-injection after page load failed:', err));
+    });
+  }
+
   private async injectCustomContent(page: Page) {
-    // Inject custom CSS if provided
-    if (this.opts.injectCss) {
-      if (fs.existsSync(this.opts.injectCss)) {
-        try {
-          const cssContent = await readFileWithRetry(this.opts.injectCss);
-          await page.addStyleTag({ content: cssContent });
-          console.log(`Injected CSS from ${this.opts.injectCss}`);
-        } catch (err) {
-          console.error(`Failed to inject CSS from ${this.opts.injectCss}:`, err);
-        }
-      } else {
-        console.warn(`CSS file ${this.opts.injectCss} not found; skipping injection`);
+    if (!this.opts.injectCss && !this.opts.injectJs) return;
+    // Chromium's own network error page: nothing of ours belongs there, and its
+    // auto-reload into the real page fires domcontentloaded again.
+    if (page.isClosed() || page.url().startsWith('chrome-error://')) return;
+    // Read before touching the page, so nothing slow sits between claim and insert.
+    const read = async (file: string | undefined, kind: string) => {
+      if (!file) return null;
+      if (!fs.existsSync(file)) {
+        console.warn(`${kind} file ${file} not found; skipping injection`);
+        return null;
       }
-    }
-    // Inject custom JS if provided
-    if (this.opts.injectJs) {
-      if (fs.existsSync(this.opts.injectJs)) {
-        try {
-          const jsContent = await readFileWithRetry(this.opts.injectJs);
-          await page.addScriptTag({ content: jsContent });
-          console.log(`Injected JS from ${this.opts.injectJs}`);
-        } catch (err) {
-          console.error(`Failed to inject JS from ${this.opts.injectJs}:`, err);
-        }
-      } else {
-        console.warn(`JS file ${this.opts.injectJs} not found; skipping injection`);
+      try {
+        return await readFileWithRetry(file);
+      } catch (err) {
+        console.error(`Failed to read ${kind} from ${file}:`, err);
+        return null;
       }
+    };
+    const css = await read(this.opts.injectCss, 'CSS');
+    const js = await read(this.opts.injectJs, 'JS');
+    if (css === null && js === null) return;
+    // Claim the document and insert both tags in ONE evaluate, which runs to completion
+    // inside a single document. Separate calls (claim, addStyleTag, addScriptTag) can
+    // straddle a navigation: CI caught the claim landing in the old document and the
+    // script in the new one, whose own load then ran the channel JS a second time. Two
+    // callers racing (this listener and an explicit call after goto or refreshPage)
+    // cannot both claim, so the custom JS never runs twice in one document.
+    let injected = false;
+    try {
+      injected = await page.evaluate(({ css, js }) => {
+        const key = Symbol.for('page-stream.custom-content');
+        const w = window as any;
+        if (w[key]) return false;
+        Object.defineProperty(w, key, { value: true });
+        const parent = document.head || document.documentElement;
+        if (css !== null) {
+          const style = document.createElement('style');
+          style.textContent = css;
+          parent.appendChild(style);
+        }
+        if (js !== null) {
+          const script = document.createElement('script');
+          script.textContent = js;
+          parent.appendChild(script);
+        }
+        return true;
+      }, { css, js });
+    } catch (err: any) {
+      // The document was replaced mid-call; that load's own event will inject.
+      console.warn(`[inject] Skipped a document that navigated away: ${err.message || err}`);
+      return;
     }
+    if (!injected) return;
+    if (css !== null) console.log(`Injected CSS from ${this.opts.injectCss}`);
+    if (js !== null) console.log(`Injected JS from ${this.opts.injectJs}`);
   }
 }
 
