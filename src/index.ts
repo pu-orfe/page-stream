@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import { chromium, Browser, Page, BrowserContext } from 'playwright';
 import os from 'node:os';
 
-interface StreamOptions {
+export interface StreamOptions {
   url: string;
   ingest: string; // e.g. srt://host:port?streamid=... or rtmp://...
   width: number;
@@ -202,6 +202,7 @@ export class PageStreamer {
       let pageFound = this.persistentContext.pages()[0];
       if (!pageFound) {
         pageFound = await this.persistentContext.newPage();
+        this.reinjectOnEveryLoad(pageFound);
         // Add custom headers before navigation
         await pageFound.setExtraHTTPHeaders({
           'x-wdsoit-bot-bypass': 'true'
@@ -221,6 +222,7 @@ export class PageStreamer {
         }
       } else {
         // Page already exists (app mode auto-navigated). Set custom headers and reload.
+        this.reinjectOnEveryLoad(pageFound);
         await pageFound.setExtraHTTPHeaders({
           'x-wdsoit-bot-bypass': 'true'
         });
@@ -257,6 +259,7 @@ export class PageStreamer {
       // Inject visibility override early via init script
       await ctx.addInitScript({ content: VISIBILITY_OVERRIDE_SCRIPT });
       this.page = await ctx.newPage();
+      this.reinjectOnEveryLoad(this.page);
       // Add custom headers
       await this.page.setExtraHTTPHeaders({
         'x-wdsoit-bot-bypass': 'true'
@@ -774,7 +777,52 @@ export class PageStreamer {
     }
   }
 
+  /**
+   * Re-apply --inject-css/--inject-js on EVERY main-frame load, not only the loads
+   * page-stream starts itself.
+   *
+   * Chromium reloads a page on its own: its network error page retries when connectivity
+   * returns, and a captured page may meta-refresh or set location. None of those go through
+   * refreshPage(), and addStyleTag/addScriptTag live only as long as the document they were
+   * added to. On 2026-12-01 a 90-minute network loss on display-1 ended with every channel
+   * back on air but unstyled, until someone ran the refresh workflow by hand.
+   *
+   * This is a domcontentloaded listener rather than an init script so each load re-reads
+   * the files: a stylesheet changed by a deploy still takes effect on the next refresh,
+   * without a container restart. injectCustomContent is idempotent per document, so the
+   * explicit calls after page-stream's own loads and this listener cannot double up.
+   */
+  private reinjectOnEveryLoad(page: Page) {
+    if (!this.opts.injectCss && !this.opts.injectJs) return;
+    page.on('domcontentloaded', () => {
+      this.injectCustomContent(page).catch(err =>
+        console.error('[inject] Re-injection after page load failed:', err));
+    });
+  }
+
   private async injectCustomContent(page: Page) {
+    if (!this.opts.injectCss && !this.opts.injectJs) return;
+    // Chromium's own network error page: nothing of ours belongs there, and its
+    // auto-reload into the real page fires domcontentloaded again.
+    if (page.isClosed() || page.url().startsWith('chrome-error://')) return;
+    // Claim this document exactly once. The check-and-set runs as a single evaluate inside
+    // the page, so two callers racing (the listener and an explicit call after goto or
+    // refreshPage) cannot both win; the custom JS must never run twice in one document.
+    let claimed = false;
+    try {
+      claimed = await page.evaluate(() => {
+        const key = Symbol.for('page-stream.custom-content');
+        const w = window as any;
+        if (w[key]) return false;
+        Object.defineProperty(w, key, { value: true });
+        return true;
+      });
+    } catch (err: any) {
+      // The document was replaced mid-call; that load's own event will inject.
+      console.warn(`[inject] Skipped a document that navigated away: ${err.message || err}`);
+      return;
+    }
+    if (!claimed) return;
     // Inject custom CSS if provided
     if (this.opts.injectCss) {
       if (fs.existsSync(this.opts.injectCss)) {
