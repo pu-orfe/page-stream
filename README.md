@@ -172,8 +172,8 @@ Optional:
       --graceful-stop-signal  Signal for graceful stop (default SIGTERM)
       --reconnect-attempts    Max reconnect attempts (0 = infinite, default 0)
       --auto-refresh-seconds  Auto page reload interval in seconds (0=disable)
-      --inject-css <file>         Inject CSS from file into the page
-      --inject-js <file>          Inject JavaScript from file into the page
+      --inject-css <files>        Inject CSS into the page (comma-separated list)
+      --inject-js <files>         Inject JavaScript into the page (comma-separated list)
       --video-file <path>         Stream video file directly (bypasses browser)
       --video-loop                Loop video file continuously
       --fallback-demo-page        Stream the bundled demo page if a local --url is
@@ -187,6 +187,23 @@ does not re-encode, so whatever is sent is exactly what it pays egress on — an
 scales with viewers, not channels. Deployments publishing to a relay should cap this from
 their channel map rather than per container: `page-stream-config` renders one
 `DEFAULT_VIDEO_BITRATE` into every producer for that reason.
+
+### `--inject-css` / `--inject-js`
+
+Each takes one file or a comma-separated list. The `INJECT_CSS` and `INJECT_JS`
+environment variables take the same form. Stylesheets are applied in the order listed,
+so a later file wins a tie. Scripts run in the order listed, once per page load.
+
+```bash
+page-stream --ingest "$INGEST" --url https://example.org/ \
+  --inject-css /assets/channel.css \
+  --inject-js /assets/channel.js,/assets/season.js
+```
+
+Every file is read again on each page load. That includes reloads the page starts
+itself, such as Chromium retrying after a network loss. So editing a listed file takes
+effect at the next reload, with no restart. A missing file is skipped with a warning
+and the other files still apply. File names cannot contain commas.
 
 ### `--url` targets
 

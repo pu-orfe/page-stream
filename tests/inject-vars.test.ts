@@ -34,3 +34,22 @@ test('entrypoint honors per-container INJECT_CSS/INJECT_JS env vars', async () =
   assert.match(out(), /\/out\/demo\/assets\/inject.css/);
   assert.match(out(), /\/out\/demo\/assets\/inject.js/);
 });
+
+test('entrypoint passes a comma-separated INJECT_JS list through as one argument', async () => {
+  const list = '/out/assets/channel.js,/out/assets/holiday/standard-1.js,/out/assets/holiday-overlay.js';
+  const ep = spawn('bash', ['./scripts/entrypoint.sh','--ingest','srt://dummy?streamid=test'], {
+    env: { ...process.env, PAGE_STREAM_TEST_MODE: '1', LIGHTWEIGHT_NOVNC: '1', INJECT_JS: list },
+    stdio: ['ignore','pipe','pipe']
+  });
+  let stdout=''; let stderr='';
+  ep.stdout.on('data', (d: any) => stdout += d.toString());
+  ep.stderr.on('data', (d: any) => stderr += d.toString());
+  const out = () => stderr + stdout;
+  try {
+    await waitFor(/--inject-js \S+/, out, 3000);
+  } finally {
+    ep.kill();
+  }
+  // Split on whitespace or truncated at a comma, the engine would see one wrong path.
+  assert.match(out(), new RegExp(`--inject-js ${list.replace(/[.]/g, '\\.')}(\\s|$)`));
+});
