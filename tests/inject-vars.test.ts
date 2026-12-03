@@ -51,5 +51,7 @@ test('entrypoint passes a comma-separated INJECT_JS list through as one argument
     ep.kill();
   }
   // Split on whitespace or truncated at a comma, the engine would see one wrong path.
-  assert.match(out(), new RegExp(`--inject-js ${list.replace(/[.]/g, '\\.')}(\\s|$)`));
+  // A plain substring match up to the line end: the whole list, and nothing after it.
+  assert.ok(out().includes(`--inject-js ${list}\n`),
+    `expected the whole list as one --inject-js value; got:\n${out()}`);
 });
