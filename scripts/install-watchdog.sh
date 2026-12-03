@@ -106,6 +106,12 @@ printf "  ${CYAN}·${NC} copied, not referenced in place, so a CI workspace clea
 printf "\n${BOLD}[3/4] Writing the LaunchAgent${NC}\n"
 # The job sources the env file at run time rather than embedding values, so rotating a key
 # needs no reinstall - and no secret is ever written into a world-readable plist.
+#
+# UNQUOTED heredoc, so ${LABEL}, ${INTERVAL} and the paths are filled in. That also means
+# the shell executes anything in backticks or $( ) inside it, comments included: a
+# `launchctl kickstart` quoted in the XML comment below ran on every install, printed its
+# usage error into the deploy log, and left the comment with a hole where the command was.
+# Escape them (\`...\`). tests/install-watchdog.test.ts fails if a command runs here.
 cat > "$PLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -120,7 +126,7 @@ cat > "$PLIST" <<PLISTEOF
   </array>
   <!-- launchd starts jobs with a minimal PATH; Homebrew (including a non-standard prefix
        like ~/.homebrew) is not on it. The script also self-heals its PATH, but setting it
-       here means a plain `launchctl kickstart` behaves identically. -->
+       here means a plain \`launchctl kickstart\` behaves identically. -->
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
