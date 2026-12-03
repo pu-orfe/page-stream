@@ -31,8 +31,8 @@ export interface StreamOptions {
   suppressAutomationBanner: boolean; // hide "controlled by automated test software" message
   autoDismissInfobar: boolean; // attempt to close top automation infobar via xdotool (best effort)
   cropInfobar: number; // if >0, crop this many pixels from top of capture to hide infobar
-  injectCss?: string; // path to CSS file to inject into the page
-  injectJs?: string; // path to JS file to inject into the page
+  injectCss?: string; // CSS file(s) to inject into the page; comma-separated, applied in order
+  injectJs?: string; // JS file(s) to inject into the page; comma-separated, run in order
   videoFile?: string; // path to video file for direct streaming (bypasses browser)
   videoLoop: boolean; // loop video file continuously
   overlayLeft?: string; // path to image overlay in lower left corner
@@ -805,29 +805,17 @@ export class PageStreamer {
     // Chromium's own network error page: nothing of ours belongs there, and its
     // auto-reload into the real page fires domcontentloaded again.
     if (page.isClosed() || page.url().startsWith('chrome-error://')) return;
-    // Read before touching the page, so nothing slow sits between claim and insert.
-    const read = async (file: string | undefined, kind: string) => {
-      if (!file) return null;
-      if (!fs.existsSync(file)) {
-        console.warn(`${kind} file ${file} not found; skipping injection`);
-        return null;
-      }
-      try {
-        return await readFileWithRetry(file);
-      } catch (err) {
-        console.error(`Failed to read ${kind} from ${file}:`, err);
-        return null;
-      }
-    };
-    const css = await read(this.opts.injectCss, 'CSS');
-    const js = await read(this.opts.injectJs, 'JS');
-    if (css === null && js === null) return;
-    // Claim the document and insert both tags in ONE evaluate, which runs to completion
+    // Read every file before touching the page, so nothing slow sits between claim and
+    // insert. Read on EVERY load, so changing a listed file takes effect on the next reload.
+    const css = await readInjectList(this.opts.injectCss, 'CSS');
+    const js = await readInjectList(this.opts.injectJs, 'JS');
+    if (css.length === 0 && js.length === 0) return;
+    // Claim the document and insert every tag in ONE evaluate, which runs to completion
     // inside a single document. Separate calls (claim, addStyleTag, addScriptTag) can
     // straddle a navigation: CI caught the claim landing in the old document and the
     // script in the new one, whose own load then ran the channel JS a second time. Two
     // callers racing (this listener and an explicit call after goto or refreshPage)
-    // cannot both claim, so the custom JS never runs twice in one document.
+    // cannot both claim, so no listed script ever runs twice in one document.
     let injected = false;
     try {
       injected = await page.evaluate(({ css, js }) => {
@@ -836,27 +824,59 @@ export class PageStreamer {
         if (w[key]) return false;
         Object.defineProperty(w, key, { value: true });
         const parent = document.head || document.documentElement;
-        if (css !== null) {
+        // Stylesheets in list order, so a later file wins a tie, as on the command line.
+        for (const text of css) {
           const style = document.createElement('style');
-          style.textContent = css;
+          style.textContent = text;
           parent.appendChild(style);
         }
-        if (js !== null) {
+        // An inline script runs synchronously when appended, so these run in list order
+        // and each sees what the previous one left on window.
+        for (const text of js) {
           const script = document.createElement('script');
-          script.textContent = js;
+          script.textContent = text;
           parent.appendChild(script);
         }
         return true;
-      }, { css, js });
+      }, { css: css.map(f => f.text), js: js.map(f => f.text) });
     } catch (err: any) {
       // The document was replaced mid-call; that load's own event will inject.
       console.warn(`[inject] Skipped a document that navigated away: ${err.message || err}`);
       return;
     }
     if (!injected) return;
-    if (css !== null) console.log(`Injected CSS from ${this.opts.injectCss}`);
-    if (js !== null) console.log(`Injected JS from ${this.opts.injectJs}`);
+    for (const f of css) console.log(`Injected CSS from ${f.file}`);
+    for (const f of js) console.log(`Injected JS from ${f.file}`);
   }
+}
+
+/**
+ * Split an --inject-css/--inject-js value into its files: comma-separated, whitespace
+ * around each name ignored, empty entries dropped. A single path is a list of one, so
+ * every existing invocation means what it did before.
+ */
+export function parseInjectList(value: string | undefined): string[] {
+  return (value ?? '').split(',').map(s => s.trim()).filter(Boolean);
+}
+
+/**
+ * Read each listed file. A missing or unreadable file is skipped with a message and the
+ * rest still apply: one absent overlay must not cost a channel its own stylesheet.
+ */
+async function readInjectList(value: string | undefined, kind: string) {
+  const out: { file: string; text: string }[] = [];
+  for (const file of parseInjectList(value)) {
+    if (!fs.existsSync(file)) {
+      console.warn(`${kind} file ${file} not found; skipping injection`);
+      continue;
+    }
+    try {
+      out.push({ file, text: await readFileWithRetry(file) });
+    } catch (err) {
+      console.error(`Failed to read ${kind} from ${file}:`, err);
+    }
+  }
+  return out;
 }
 
 async function main() {
@@ -880,8 +900,8 @@ async function main() {
   .option('--no-suppress-automation-banner', 'Do not hide Chromium automation banner')
   .option('--auto-dismiss-infobar', 'Attempt to auto-dismiss Chromium automation infobar using xdotool (best effort)', false)
   .option('--crop-infobar <px>', 'Crop this many pixels from the top of the captured video (removes persistent infobar rather than clicking it)', (v: string)=>parseInt(v,10), 0)
-  .option('--inject-css <file>', 'Inject CSS from file into the page')
-  .option('--inject-js <file>', 'Inject JavaScript from file into the page')
+  .option('--inject-css <files>', 'Inject CSS into the page; comma-separate several files, applied in order')
+  .option('--inject-js <files>', 'Inject JavaScript into the page; comma-separate several files, run in order')
   .option('--fallback-demo-page', 'If a local --url does not exist, stream the bundled demo page instead of exiting (legacy behaviour; hides misconfiguration)', false)
     .option('--refresh-signal <sig>', 'POSIX signal to trigger page refresh', 'SIGHUP')
     .option('--graceful-stop-signal <sig>', 'Signal to gracefully stop', 'SIGTERM')
